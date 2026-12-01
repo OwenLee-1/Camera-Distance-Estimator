@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+logs/
+*.mp4
+calibration_data.npz
+K.txt
+.idea/
+.vscode/

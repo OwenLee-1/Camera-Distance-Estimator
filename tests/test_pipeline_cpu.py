@@ -1,0 +1,179 @@
+"""Hardware-independent unit tests (no CUDA required)."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from calibration import (  # noqa: E402
+    load_k_txt,
+    scale_intrinsics,
+    valid_rectified_mask,
+    write_k_txt,
+)
+from config import ObstacleConfig  # noqa: E402
+from distance_calc import disparity_to_depth, make_synthetic_depth  # noqa: E402
+from frame_sync import pair_from_buffers  # noqa: E402
+from obstacle import ObstacleEstimator, WarningState  # noqa: E402
+from video_input import FramePacket  # noqa: E402
+
+
+class TestKTxt(unittest.TestCase):
+    def test_roundtrip(self):
+        k = np.array(
+            [[700.0, 0.0, 320.0], [0.0, 700.0, 240.0], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "K.txt"
+            write_k_txt(path, k, 0.12)
+            k2, b2 = load_k_txt(path)
+            np.testing.assert_allclose(k, k2)
+            self.assertAlmostEqual(b2, 0.12)
+
+    def test_demo_k_loads(self):
+        demo = ROOT / "Fast-FoundationStereo" / "demo_data" / "K.txt"
+        k, baseline = load_k_txt(demo)
+        self.assertEqual(k.shape, (3, 3))
+        self.assertGreater(baseline, 0)
+        self.assertGreater(k[0, 0], 0)
+
+    def test_scale_intrinsics(self):
+        k = np.eye(3, dtype=np.float64)
+        k[0, 0] = 100.0
+        k[1, 1] = 100.0
+        k[0, 2] = 50.0
+        k[1, 2] = 40.0
+        ks = scale_intrinsics(k, 0.5)
+        self.assertAlmostEqual(ks[0, 0], 50.0)
+        self.assertAlmostEqual(ks[0, 2], 25.0)
+
+
+class TestDisparityDepth(unittest.TestCase):
+    def test_known_depth(self):
+        # Z = fx * B / d  =>  d = fx * B / Z
+        fx, baseline, z = 500.0, 0.1, 10.0
+        disp = np.full((4, 8), fx * baseline / z, dtype=np.float32)
+        depth = disparity_to_depth(disp, fx, baseline, remove_invisible=False)
+        np.testing.assert_allclose(depth, z, rtol=1e-5)
+
+    def test_invalid_disparity_is_nan(self):
+        disp = np.zeros((4, 4), dtype=np.float32)
+        depth = disparity_to_depth(disp, 500.0, 0.1, remove_invisible=False)
+        self.assertTrue(np.all(np.isnan(depth)))
+
+    def test_remove_invisible(self):
+        disp = np.full((2, 5), 10.0, dtype=np.float32)  # x - d < 0 for x < 10
+        depth = disparity_to_depth(disp, 500.0, 0.1, remove_invisible=True)
+        self.assertTrue(np.all(np.isnan(depth)))
+
+
+class TestFrameSync(unittest.TestCase):
+    def _pkt(self, name, arrival, source=None, has_source=False):
+        return FramePacket(
+            frame=np.zeros((2, 2, 3), dtype=np.uint8),
+            arrival_monotonic=arrival,
+            source_timestamp_s=source,
+            frame_id=1,
+            source_name=name,
+            has_source_timestamp=has_source,
+        )
+
+    def test_pairs_closest(self):
+        left = [self._pkt("left", 1.00), self._pkt("left", 1.05)]
+        right = [self._pkt("right", 1.049)]
+        pair, status = pair_from_buffers(
+            left, right, max_pair_delta_s=0.05, max_frame_age_s=10.0, now_monotonic=1.06
+        )
+        self.assertTrue(status.ok)
+        self.assertIsNotNone(pair)
+        self.assertAlmostEqual(pair.left.arrival_monotonic, 1.05)
+
+    def test_rejects_stale(self):
+        left = [self._pkt("left", 0.0)]
+        right = [self._pkt("right", 0.0)]
+        pair, status = pair_from_buffers(
+            left, right, max_pair_delta_s=0.05, max_frame_age_s=0.1, now_monotonic=5.0
+        )
+        self.assertFalse(status.ok)
+        self.assertIsNone(pair)
+
+    def test_source_timestamps(self):
+        left = [self._pkt("left", 100.0, source=1.00, has_source=True)]
+        right = [self._pkt("right", 100.5, source=1.02, has_source=True)]
+        pair, status = pair_from_buffers(
+            left, right, max_pair_delta_s=0.05, max_frame_age_s=10.0, now_monotonic=101.0
+        )
+        self.assertTrue(status.ok)
+        self.assertTrue(pair.used_source_timestamps)
+        self.assertAlmostEqual(pair.pair_delta_s, 0.02, places=5)
+
+
+class TestObstacleEstimator(unittest.TestCase):
+    def test_detects_near_obstacle(self):
+        depth = make_synthetic_depth(240, 320, obstacle_distance_m=6.0)
+        cfg = ObstacleConfig(
+            roi_norm=(0.2, 0.2, 0.8, 0.8),
+            min_cluster_pixels=50,
+            temporal_window=1,
+            warning_m=8.0,
+            caution_m=15.0,
+        )
+        est = ObstacleEstimator(cfg)
+        m = est.estimate(depth)
+        self.assertTrue(m.valid)
+        self.assertIsNotNone(m.distance_m)
+        self.assertLess(m.distance_m, 7.0)
+        self.assertEqual(m.warning_state, WarningState.RED)
+
+    def test_invalid_depth_is_gray(self):
+        depth = np.full((120, 160), np.nan, dtype=np.float32)
+        est = ObstacleEstimator(ObstacleConfig(temporal_window=1, min_cluster_pixels=10))
+        m = est.estimate(depth)
+        self.assertFalse(m.valid)
+        self.assertEqual(m.warning_state, WarningState.GRAY)
+
+    def test_far_obstacle_green(self):
+        depth = make_synthetic_depth(240, 320, obstacle_distance_m=20.0, background_m=25.0)
+        cfg = ObstacleConfig(
+            min_cluster_pixels=50,
+            temporal_window=1,
+            warning_m=8.0,
+            caution_m=15.0,
+            near_band_m=1.0,
+        )
+        m = ObstacleEstimator(cfg).estimate(depth)
+        self.assertTrue(m.valid)
+        self.assertEqual(m.warning_state, WarningState.GREEN)
+
+
+class TestRectifiedMask(unittest.TestCase):
+    def test_border_fallback(self):
+        calib = {"image_size": (100, 50)}
+        mask = valid_rectified_mask((50, 100), calib, border=2)
+        self.assertFalse(mask[0, 0])
+        self.assertTrue(mask[25, 50])
+
+
+class TestDemoImagesReadable(unittest.TestCase):
+    def test_demo_pair(self):
+        left = ROOT / "Fast-FoundationStereo" / "demo_data" / "left.png"
+        right = ROOT / "Fast-FoundationStereo" / "demo_data" / "right.png"
+        l = cv2.imread(str(left))
+        r = cv2.imread(str(right))
+        self.assertIsNotNone(l)
+        self.assertIsNotNone(r)
+        self.assertEqual(l.shape, r.shape)
+
+
+if __name__ == "__main__":
+    unittest.main()
