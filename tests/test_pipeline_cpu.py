@@ -20,10 +20,16 @@ from calibration import (  # noqa: E402
     valid_rectified_mask,
     write_k_txt,
 )
-from config import ObstacleConfig  # noqa: E402
+from config import ObstacleConfig, SgbmConfig  # noqa: E402
 from distance_calc import disparity_to_depth, make_synthetic_depth  # noqa: E402
 from frame_sync import pair_from_buffers  # noqa: E402
 from obstacle import ObstacleEstimator, WarningState  # noqa: E402
+from stereo_sgbm import (  # noqa: E402
+    analyze_frame_sgbm,
+    create_sgbm_matcher,
+    fixed_point_disparity_to_float,
+    resolve_backend,
+)
 from video_input import FramePacket  # noqa: E402
 
 
@@ -173,6 +179,68 @@ class TestDemoImagesReadable(unittest.TestCase):
         self.assertIsNotNone(l)
         self.assertIsNotNone(r)
         self.assertEqual(l.shape, r.shape)
+
+
+class TestSgbmBackend(unittest.TestCase):
+    def test_fixed_point_divide_by_16(self):
+        raw = np.array([[160, 320], [0, -16]], dtype=np.int16)
+        disp = fixed_point_disparity_to_float(raw, min_disparity=0)
+        self.assertAlmostEqual(float(disp[0, 0]), 10.0)
+        self.assertAlmostEqual(float(disp[0, 1]), 20.0)
+        self.assertTrue(np.isnan(disp[1, 0]))
+        self.assertTrue(np.isnan(disp[1, 1]))
+
+    def test_resolve_backend_auto(self):
+        self.assertEqual(
+            resolve_backend("auto", cuda_ok=True, model_path_exists=True), "nvidia"
+        )
+        self.assertEqual(
+            resolve_backend("auto", cuda_ok=False, model_path_exists=True), "sgbm"
+        )
+        self.assertEqual(
+            resolve_backend("auto", cuda_ok=True, model_path_exists=False), "sgbm"
+        )
+        self.assertEqual(
+            resolve_backend("sgbm", cuda_ok=True, model_path_exists=True), "sgbm"
+        )
+
+    def test_create_matcher_rejects_bad_num_disp(self):
+        with self.assertRaises(ValueError):
+            create_sgbm_matcher(SgbmConfig(num_disparities=100))
+
+    def test_sgbm_on_demo_pair_produces_finite_depth(self):
+        left_p = ROOT / "Fast-FoundationStereo" / "demo_data" / "left.png"
+        right_p = ROOT / "Fast-FoundationStereo" / "demo_data" / "right.png"
+        k_path = ROOT / "Fast-FoundationStereo" / "demo_data" / "K.txt"
+        left = cv2.imread(str(left_p))
+        right = cv2.imread(str(right_p))
+        self.assertIsNotNone(left)
+        self.assertIsNotNone(right)
+        k, baseline = load_k_txt(k_path)
+        scale = 0.5
+        k_scaled = scale_intrinsics(k, scale)
+        matcher = create_sgbm_matcher(SgbmConfig(num_disparities=128, block_size=5))
+        result = analyze_frame_sgbm(
+            matcher,
+            left,
+            right,
+            k=k_scaled,
+            baseline=baseline,
+            scale=scale,
+            remove_invisible=True,
+        )
+        self.assertEqual(
+            result.input_hw,
+            (int(round(left.shape[0] * scale)), int(round(left.shape[1] * scale))),
+        )
+        self.assertGreater(result.inference_ms, 0.0)
+        finite = np.isfinite(result.depth_m)
+        self.assertGreater(int(finite.sum()), 100)
+        # Invalid disparity must become NaN depth (never "infinite clear air").
+        self.assertTrue(np.all(~np.isfinite(result.disparity) | (result.disparity > 0)))
+        self.assertTrue(
+            np.all(np.isnan(result.depth_m[~np.isfinite(result.disparity)]))
+        )
 
 
 if __name__ == "__main__":

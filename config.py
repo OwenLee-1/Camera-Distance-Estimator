@@ -65,6 +65,31 @@ class ModelConfig:
 
 
 @dataclass
+class SgbmConfig:
+    """OpenCV StereoSGBM CPU backend parameters.
+
+    OpenCV returns fixed-point disparity (value / 16 = pixels). Invalid samples
+    are filtered before depth conversion. Tune these for the target CPU laptop
+    (latency vs. density); physical accuracy still requires measured validation.
+    """
+
+    min_disparity: int = 0
+    # Must be divisible by 16 (OpenCV requirement).
+    num_disparities: int = 128
+    block_size: int = 5  # odd, >= 3
+    # Smoothness penalties; defaults follow common OpenCV guidance (8*bs^2, 32*bs^2).
+    P1: int = 8 * 5 * 5
+    P2: int = 32 * 5 * 5
+    disp12_max_diff: int = 1
+    pre_filter_cap: int = 63
+    uniqueness_ratio: int = 10
+    speckle_window_size: int = 100
+    speckle_range: int = 32
+    # One of: SGBM, HH, SGBM_3WAY, HH4 (see cv2.STEREO_SGBM_MODE_*).
+    mode: str = "SGBM_3WAY"
+
+
+@dataclass
 class CalibrationConfig:
     """Stereo calibration / rectification settings."""
 
@@ -135,8 +160,12 @@ class AppConfig:
     """Top-level application configuration."""
 
     mode: str = "live"  # live | demo | file | synthetic
+    # Stereo depth backend: auto | nvidia | sgbm
+    # auto → NVIDIA Fast-FoundationStereo when CUDA + weights exist, else SGBM.
+    backend: str = "auto"
     video: VideoConfig = field(default_factory=VideoConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
+    sgbm: SgbmConfig = field(default_factory=SgbmConfig)
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     obstacle: ObstacleConfig = field(default_factory=ObstacleConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)

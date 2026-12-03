@@ -133,6 +133,7 @@ def compose_monitor_frame(
     hud = hud or {}
     y = banner_h + 28
     for key in (
+        "backend",
         "fps",
         "inference_ms",
         "pair_delta_ms",

@@ -5,9 +5,15 @@ Ground-based flight-test validation tool. Does not control the aircraft.
 Modes
 -----
 live       : left/right video sources (USB, file, or network URL)
-demo       : NVIDIA sample stereo pair + K.txt (requires CUDA + weights)
+demo       : NVIDIA sample stereo pair + K.txt
 file       : prerecorded left/right videos or images
-synthetic  : pipeline test with synthetic depth (no CUDA / no weights)
+synthetic  : pipeline test with synthetic depth (no stereo matcher)
+
+Backends (--backend)
+--------------------
+auto       : NVIDIA Fast-FoundationStereo when CUDA + weights exist, else SGBM
+nvidia     : Fast-FoundationStereo (CUDA + weights required)
+sgbm       : OpenCV StereoSGBM on CPU (no PyTorch / CUDA / weights)
 """
 
 from __future__ import annotations
@@ -41,6 +47,11 @@ from distance_calc import (
 from frame_sync import connection_summary, get_synchronized_pair
 from functions import ema
 from obstacle import ObstacleEstimator, ObstacleMeasurement, WarningState
+from stereo_sgbm import (
+    analyze_frame_sgbm,
+    create_sgbm_matcher,
+    resolve_backend,
+)
 from video_input import FramePacket, StereoCapture
 
 
@@ -53,6 +64,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("live", "demo", "file", "synthetic"),
         default="live",
         help="Operating mode",
+    )
+    p.add_argument(
+        "--backend",
+        choices=("auto", "nvidia", "sgbm"),
+        default=None,
+        help=(
+            "Depth backend: auto (NVIDIA if CUDA+weights else SGBM), "
+            "nvidia (Fast-FoundationStereo), or sgbm (OpenCV CPU StereoSGBM)"
+        ),
     )
     p.add_argument("--left", type=parse_source, default=None, help="Left source")
     p.add_argument("--right", type=parse_source, default=None, help="Right source")
@@ -82,6 +102,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def apply_cli_overrides(cfg: AppConfig, args: argparse.Namespace) -> AppConfig:
     cfg.mode = args.mode
+    if args.backend is not None:
+        cfg.backend = args.backend
     if args.left is not None:
         cfg.video.left_source = args.left
     if args.right is not None:
@@ -96,6 +118,11 @@ def apply_cli_overrides(cfg: AppConfig, args: argparse.Namespace) -> AppConfig:
         cfg.model.valid_iters = args.valid_iters
     if args.max_disp is not None:
         cfg.model.max_disp = args.max_disp
+        # Keep SGBM search range aligned when the shared CLI flag is used.
+        num = int(args.max_disp)
+        if num % 16 != 0:
+            num = max(16, int(round(num / 16.0)) * 16)
+        cfg.sgbm.num_disparities = num
     if args.scale is not None:
         cfg.model.scale = args.scale
     if args.max_pair_delta_ms is not None:
@@ -206,6 +233,9 @@ def process_stereo(
     baseline: float,
     model,
     estimator: ObstacleEstimator,
+    *,
+    active_backend: str = "synthetic",
+    sgbm_matcher=None,
 ):
     """Rectify (optional), run depth, estimate obstacle proximity."""
     if calibration is not None and not cfg.calibration.skip_rectify:
@@ -219,14 +249,31 @@ def process_stereo(
     k_scaled = scale_intrinsics(k_full, scale)
     inference_ms = 0.0
 
-    if model is None:
+    if active_backend == "synthetic" or (model is None and sgbm_matcher is None):
         left_s, _ = resize_stereo_pair(left_r, right_r, scale)
         h, w = left_s.shape[:2]
         depth = make_synthetic_depth(
             h, w, obstacle_distance_m=float(cfg.synthetic_obstacle_m or 6.0)
         )
         depth = _apply_mask(depth, valid_mask, scale)
+    elif active_backend == "sgbm":
+        if sgbm_matcher is None:
+            raise RuntimeError("SGBM backend selected but matcher was not initialized")
+        result = analyze_frame_sgbm(
+            sgbm_matcher,
+            left_r,
+            right_r,
+            k=k_scaled,
+            baseline=baseline,
+            scale=scale,
+            remove_invisible=cfg.model.remove_invisible,
+            min_disparity=cfg.sgbm.min_disparity,
+        )
+        depth = _apply_mask(result.depth_m, valid_mask, scale)
+        inference_ms = result.inference_ms
     else:
+        if model is None:
+            raise RuntimeError("NVIDIA backend selected but model was not initialized")
         result = analyze_frame(
             model,
             left_r,
@@ -320,24 +367,43 @@ def run(cfg: AppConfig, once: bool = False, no_display: bool = False) -> int:
     print(f"Baseline: {baseline:.4f} m | fx(full-res): {float(k_full[0, 0]):.2f} px")
 
     model = None
-    if cfg.mode != "synthetic":
-        if not cuda_available() and cfg.model.require_cuda:
-            print(
-                "CUDA unavailable. On macOS use:  python main.py --mode synthetic --once --no-display\n"
-                "Full Fast-FoundationStereo inference requires the Windows CUDA laptop "
-                "and downloaded weights under Fast-FoundationStereo/weights/."
+    sgbm_matcher = None
+    if cfg.mode == "synthetic":
+        active_backend = "synthetic"
+    else:
+        active_backend = resolve_backend(
+            cfg.backend,
+            cuda_ok=cuda_available(),
+            model_path_exists=Path(cfg.model.model_path).exists(),
+        )
+        if active_backend == "nvidia":
+            if not cuda_available() and cfg.model.require_cuda:
+                print(
+                    "CUDA unavailable for --backend nvidia. "
+                    "Use --backend sgbm on CPU machines, or --mode synthetic for pipeline checks."
+                )
+                return 2
+            model = initialize_model(
+                model_path=cfg.model.model_path,
+                valid_iters=cfg.model.valid_iters,
+                max_disp=cfg.model.max_disp,
+                require_cuda=cfg.model.require_cuda,
             )
-            return 2
-        model = initialize_model(
-            model_path=cfg.model.model_path,
-            valid_iters=cfg.model.valid_iters,
-            max_disp=cfg.model.max_disp,
-            require_cuda=cfg.model.require_cuda,
-        )
-        print(
-            f"Model loaded: iters={cfg.model.valid_iters}, "
-            f"max_disp={cfg.model.max_disp}, scale={cfg.model.scale}"
-        )
+            print(
+                f"Backend: nvidia | iters={cfg.model.valid_iters}, "
+                f"max_disp={cfg.model.max_disp}, scale={cfg.model.scale}"
+            )
+        else:
+            sgbm_matcher = create_sgbm_matcher(cfg.sgbm)
+            print(
+                f"Backend: sgbm (OpenCV StereoSGBM) | "
+                f"num_disparities={cfg.sgbm.num_disparities}, "
+                f"block_size={cfg.sgbm.block_size}, scale={cfg.model.scale}"
+            )
+            if cfg.backend == "auto":
+                print(
+                    "auto selected SGBM (CUDA/weights unavailable for Fast-FoundationStereo)."
+                )
 
     estimator = ObstacleEstimator(cfg.obstacle)
     logger = FlightLogger(cfg.logging)
@@ -397,6 +463,7 @@ def run(cfg: AppConfig, once: bool = False, no_display: bool = False) -> int:
                         reason=f"sync:{status.reason}",
                     )
                     hud = {
+                        "backend": active_backend,
                         "fps": f"{fps_smooth:.1f}",
                         "inference_ms": "n/a",
                         "pair_delta_ms": (
@@ -453,6 +520,8 @@ def run(cfg: AppConfig, once: bool = False, no_display: bool = False) -> int:
                     baseline,
                     model,
                     estimator,
+                    active_backend=active_backend,
+                    sgbm_matcher=sgbm_matcher,
                 )
             except Exception as exc:  # noqa: BLE001
                 measurement = ObstacleMeasurement(
@@ -474,6 +543,7 @@ def run(cfg: AppConfig, once: bool = False, no_display: bool = False) -> int:
             frames_done += 1
 
             hud = {
+                "backend": active_backend,
                 "fps": f"{fps_smooth:.1f}",
                 "inference_ms": f"{inference_ms:.1f}",
                 "pair_delta_ms": f"{pair_delta_s * 1000.0:.1f}",
@@ -485,13 +555,16 @@ def run(cfg: AppConfig, once: bool = False, no_display: bool = False) -> int:
                 "sync": sync_reason if sync_ok else f"FAIL:{sync_reason}",
                 "mode": cfg.mode,
             }
-            try:
-                import torch
+            if active_backend == "nvidia":
+                try:
+                    import torch
 
-                if torch.cuda.is_available():
-                    hud["gpu"] = f"{torch.cuda.memory_allocated() / 1048576.0:.0f}MB alloc"
-            except Exception:
-                pass
+                    if torch.cuda.is_available():
+                        hud["gpu"] = (
+                            f"{torch.cuda.memory_allocated() / 1048576.0:.0f}MB alloc"
+                        )
+                except Exception:
+                    pass
 
             canvas = compose_monitor_frame(
                 display_left,
@@ -526,9 +599,12 @@ def run(cfg: AppConfig, once: bool = False, no_display: bool = False) -> int:
                     break
             elif once:
                 print(
-                    f"result valid={measurement.valid} "
+                    f"result backend={active_backend} "
+                    f"valid={measurement.valid} "
                     f"distance={measurement.distance_m} "
                     f"state={measurement.warning_state.value} "
+                    f"inference_ms={inference_ms:.1f} "
+                    f"fps={fps_smooth:.1f} "
                     f"reason={measurement.reason}"
                 )
 
@@ -561,7 +637,7 @@ def main(argv: Optional[list] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     cfg = apply_cli_overrides(AppConfig(), args)
-    if cfg.mode == "synthetic":
+    if cfg.mode == "synthetic" or cfg.backend == "sgbm":
         cfg.model.require_cuda = False
     # Allow CLI --k-txt to override demo intrinsics.
     if args.mode == "demo" and args.k_txt is not None and args.k_txt.exists():
