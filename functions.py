@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from typing import Optional, Sequence, Union
 
@@ -26,6 +27,21 @@ def ema(previous: float, sample: float, alpha: float = 0.2) -> float:
     return (1.0 - alpha) * previous + alpha * sample
 
 
+def silence_ffmpeg_spam() -> None:
+    """Hide noisy H.264/RTP decode warnings that Cosmostreamer RTSP often emits."""
+    os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+    os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")  # AV_LOG_QUIET
+    try:
+        cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+    except Exception:
+        pass
+    try:
+        if hasattr(cv2, "setLogLevel"):
+            cv2.setLogLevel(0)
+    except Exception:
+        pass
+
+
 def configure_opencv_threads(num_threads: Optional[int] = 4) -> int:
     """Set OpenCV intra-op threads for SGBM on CPU laptops.
 
@@ -33,6 +49,7 @@ def configure_opencv_threads(num_threads: Optional[int] = 4) -> int:
     default unchanged. On an i5-12450H, 4 threads typically balances SGBM
     parallelism without oversubscribing the UI / capture threads.
     """
+    silence_ffmpeg_spam()
     if num_threads is None or int(num_threads) <= 0:
         return int(cv2.getNumThreads())
     cv2.setNumThreads(int(num_threads))

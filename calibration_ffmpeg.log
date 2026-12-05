@@ -1,0 +1,9 @@
+Traceback (most recent call last):
+  File "C:\Users\VFS\Camera-Distance-Estimator\calibration_setup.py", line 758, in <module>
+    main()
+  File "C:\Users\VFS\Camera-Distance-Estimator\calibration_setup.py", line 726, in main
+    data = calibrate(
+           ^^^^^^^^^^
+  File "C:\Users\VFS\Camera-Distance-Estimator\calibration_setup.py", line 530, in calibrate
+    raise ValueError("Expected horizontal stereo with physical left camera first")
+ValueError: Expected horizontal stereo with physical left camera first

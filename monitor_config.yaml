@@ -38,6 +38,8 @@ model:
   require_cuda: false
 
 calibration:
+  # Final solve outputs from calibration_setup.py / Launch_Calibration*.bat.
+  # Mid-session checkpoints live in calibration_progress.npz (resume with --resume).
   calibration_path: calibration_data.npz
   k_txt_path: K.txt
   skip_rectify: false

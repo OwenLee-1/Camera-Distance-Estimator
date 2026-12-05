@@ -39,6 +39,13 @@ if not errorlevel 1 (
   exit /b 1
 )
 
+echo Watch the monitor window for LIVE / distance status.
+echo Occasional H.264/RTP decode lines are normal on Cosmostreamer RTSP —
+echo they usually mean a dropped frame, not a failed launch.
+echo.
+
+set OPENCV_LOG_LEVEL=ERROR
+set OPENCV_FFMPEG_LOGLEVEL=-8
 ".venv\Scripts\python.exe" main.py --config monitor_config.yaml --mode live --backend sgbm --calibration calibration_data.npz --k-txt K.txt --require-real-calibration
 set EXITCODE=%ERRORLEVEL%
 echo.

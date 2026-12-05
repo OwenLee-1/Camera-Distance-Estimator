@@ -39,14 +39,16 @@ Deliver a reliable Windows ground-computer tool that:
 | `config.py` | Dataclass config + YAML loader |
 | `video_input.py` | Threaded capture, timeouts, reconnect, stale/freeze detection |
 | `frame_sync.py` | Soft pairing on **local arrival** time (not exposure sync) |
-| `calibration_setup.py` | Physical checkerboard calibration |
+| `calibration_setup.py` | Physical checkerboard calibration (auto-capture, progress/resume) |
 | `generate_test_calibration.py` | Temporary synthetic calibration (software checks only) |
-| `calibration.py` | Load maps / `K.txt`, rectify |
+| `calibration.py` | Load maps / `K.txt`, rectify (honors `cameras_swapped`) |
 | `stereo_sgbm.py` / `distance_calc.py` | Depth backends (SGBM / NVIDIA) |
 | `obstacle.py` | ROI / cluster proximity estimate + exclusion masks |
 | `display.py` | Dark GCO monitor (Tkinter; no depth-map visualization) |
 | `data_logger.py` | Unique timestamped CSV per session |
 | `benchmark_scales.py` | Scale / latency / FPS benchmarking |
+| `Launch_Calibration.bat` | Quick physical calib (auto, ~8 pairs, progress checkpoints) |
+| `Launch_Calibration_Resume.bat` | Resume capture / raise pair count from progress file |
 | `Launch_Test_Monitor.bat` | Live + synthetic calibration |
 | `Launch_Monitor.bat` | Live + real calibration only |
 | `docs/OSD_AND_EXCLUSION_MASKS.md` | OSD / airframe masking guidance |
@@ -76,6 +78,8 @@ CUDA / Fast-FoundationStereo are only required for `--backend nvidia`.
 
 | Launcher | Behavior |
 |----------|----------|
+| `Launch_Calibration.bat` | Physical checkerboard capture (AUTO mode, quick ~8 pairs); writes progress + final files |
+| `Launch_Calibration_Resume.bat` | Continues from `calibration_progress.npz` to add more pairs / re-solve |
 | `Launch_Test_Monitor.bat` | Uses `test_calibration\` synthetic files; shows **TEST ONLY - UNCALIBRATED**; uses `.venv` |
 | `Launch_Monitor.bat` | Requires real `calibration_data.npz` + `K.txt`; rejects missing or synthetic files; uses `.venv` |
 
@@ -108,6 +112,7 @@ Keys / exit: **Exit** button, window close, **Q**, **Esc**, **Ctrl+C**.
 4. If RTSP returns 503 / timeout, reboot Cosmostreamer / check Goggles ↔ O4 link.
 5. Workers reconnect automatically; UI shows DOWN / STALE / FROZEN distinctly.
 6. Stale distances are never kept as VALID when sync or cameras fail.
+7. Occasional `[h264]` / `bad cseq` / `no frame!` console lines are normal on Cosmostreamer RTSP (dropped packets). Watch the OpenCV / monitor windows, not the console spam. Launchers set `OPENCV_FFMPEG_LOGLEVEL` to quiet most of it.
 
 ## Synthetic calibration (software only)
 
@@ -119,16 +124,55 @@ Writes **only** under `test_calibration\`. Distances are **TEST ONLY — UNCALIB
 
 ## Physical checkerboard calibration
 
-Board: **9×6 internal corners**. Measure printed square size (mm).
+### Board
+
+- Default search: **9×6 internal corners** (count **intersections**, not squares).
+- A sheet labeled “9×6 squares” is usually **8×5** corners — pass `--board 8,5` or let auto-guess switch.
+- Measure the real printed square size (mm) and pass `--square-mm`.
+- Prefer flat board, good lighting, board filling both views; slow moves + short pauses (blur hurts quality).
+
+### Quick first pass (recommended)
+
+Double-click **`Launch_Calibration.bat`** (AUTO capture, target **8** pairs, lower quality / faster).
+
+Or:
 
 ```powershell
-python calibration_setup.py `
+.\.venv\Scripts\python.exe calibration_setup.py `
   --left rtsp://169.254.230.161:554/video `
   --right rtsp://169.254.199.113:554/video `
-  --pairs 35 --square-mm 25
+  --pairs 8 --square-mm 25 --auto
 ```
 
-Writes project-root `calibration_data.npz` and `K.txt`. Archive RMS / vertical residual. Verify calibrated baseline ≈ **0.095 m**.
+**Controls:** AUTO saves when both windows are green and the board is briefly steady; **SPACE** force-saves; **Q** quits and keeps progress.
+
+**Outputs**
+
+| File | Role |
+|------|------|
+| `calibration_progress.npz` | Checkpoint after **every** successful pair (safe if cameras overheat / you stop early) |
+| `calibration_data.npz` | Final rectification maps + intrinsics (written after the solve) |
+| `K.txt` | Rectified `K` + baseline (m) for the depth backends |
+
+After the solve, check console RMS / vertical residual and that baseline ≈ **0.095 m** (rough 8-pair runs may land near ~0.09 m).
+
+If left/right RTSP URLs are reversed vs the physical mount, the solver sets `cameras_swapped=1` and the live monitor still works with the same URLs.
+
+### Resume / add more pairs (higher precision later)
+
+Each pair is already in `calibration_progress.npz`. To continue later:
+
+```powershell
+# Capture more until 20 total, then re-solve (overwrites calibration_data.npz / K.txt)
+.\.venv\Scripts\python.exe calibration_setup.py --resume --auto --pairs 20 --square-mm 25
+
+# Or finish a solve now from whatever is saved (needs ≥ 5 pairs; no cameras)
+.\.venv\Scripts\python.exe calibration_setup.py --from-progress
+```
+
+Double-click **`Launch_Calibration_Resume.bat`** for the resume path (default target **20** pairs).
+
+For a higher-quality session from scratch, use `--pairs 35` with varied poses.
 
 Wide-angle / OSD note: see `docs/OSD_AND_EXCLUSION_MASKS.md`. Fisheye may be required if residuals stay large.
 
@@ -200,7 +244,7 @@ Independent DJI wireless paths are **not** genlocked. Soft pairing uses a shared
 
 ## Remaining tasks before project completion
 
-1. Real stereo calibration with **35** checkerboard pairs on the flight mount  
+1. Improve physical calibration toward **15–35** pairs via `--resume` (keep varied poses)  
 2. Verify calibrated baseline against measured **95 mm**  
 3. Evaluate reprojection / vertical epipolar residuals  
 4. Static accuracy tests **2–15 m**, prioritize **7–9 m**  
@@ -223,4 +267,8 @@ python -m unittest discover -s tests -v
 | `no_pair_within_tolerance` | Confirm arrival-based sync; inspect diagnostics; do not blindly widen tolerance |
 | High latency / low FPS | Run `benchmark_scales.py`; try `opencv_num_threads: 4`; adjust `scale` carefully |
 | OSD ghosts in depth | Disable goggles OSD or set `exclude_rois_norm` |
-| Launcher refuses real mode | Missing/synthetic `K.txt` — run `calibration_setup.py` |
+| Launcher refuses real mode | Missing/synthetic `K.txt` — run `calibration_setup.py` / `Launch_Calibration.bat` |
+| H.264 / RTP console spam | Usually harmless packet loss; confirm live windows; quieted via launcher env + `silence_ffmpeg_spam()` |
+| Board stays **NO BOARD** | Count internal corners; try `--board 8,5`; allow auto-guess; flatten/light the board |
+| Stopped mid-calib / overheat | Pairs are in `calibration_progress.npz` — use `--resume` or `--from-progress` |
+| `Expected horizontal stereo…` | Older runs only; current solver auto-swaps left/right when URLs are reversed |

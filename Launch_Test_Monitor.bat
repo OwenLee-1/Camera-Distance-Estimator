@@ -29,6 +29,8 @@ if not exist "test_calibration\calibration_data.npz" (
   )
 )
 
+set OPENCV_LOG_LEVEL=ERROR
+set OPENCV_FFMPEG_LOGLEVEL=-8
 ".venv\Scripts\python.exe" main.py --config monitor_config.yaml --mode live --backend sgbm --calibration test_calibration\calibration_data.npz --k-txt test_calibration\K.txt
 set EXITCODE=%ERRORLEVEL%
 echo.

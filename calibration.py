@@ -127,7 +127,12 @@ def rectify_frames(
     right: np.ndarray,
     calibration: Dict[str, np.ndarray],
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Apply precomputed rectification maps. Frames must match calibration size."""
+    """Apply precomputed rectification maps. Frames must match calibration size.
+
+    If calibration was solved with ``cameras_swapped`` (left/right RTSP URLs
+    reversed vs the physical mount), inputs are exchanged before remap so the
+    same URL order used during capture still works at runtime.
+    """
     width, height = calibration["image_size"]
     if left is None or right is None:
         raise ValueError("Missing stereo frame")
@@ -137,6 +142,13 @@ def rectify_frames(
             f"left={left.shape[:2]}, right={right.shape[:2]}, "
             f"expected={(height, width)}"
         )
+    swapped = False
+    flag = calibration.get("cameras_swapped")
+    if flag is not None:
+        arr = np.asarray(flag).reshape(-1)
+        swapped = bool(arr.size and arr[0])
+    if swapped:
+        left, right = right, left
     left_r = cv2.remap(
         left,
         calibration["map_left_x"],
