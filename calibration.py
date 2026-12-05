@@ -25,6 +25,9 @@ import numpy as np
 DEFAULT_FILE = Path(__file__).with_name("calibration_data.npz")
 DEFAULT_K_TXT = Path(__file__).with_name("K.txt")
 
+# Stored in synthetic placeholder files and shown with any depth they produce.
+TEST_ONLY_LABEL = "TEST ONLY — UNCALIBRATED"
+
 
 def load_calibration(path: Path = DEFAULT_FILE) -> Dict[str, np.ndarray]:
     """Load calibration_data.npz written by calibration_setup.py."""
@@ -79,6 +82,35 @@ def write_k_txt(path: Path, k_rect: np.ndarray, baseline: float) -> None:
     with path.open("w", encoding="utf-8") as handle:
         handle.write(flat + "\n")
         handle.write(str(float(baseline)) + "\n")
+
+
+def synthetic_test_label(
+    calibration: Optional[Dict[str, np.ndarray]],
+) -> Optional[str]:
+    """Return the uncalibrated-test label when a loaded calibration is synthetic."""
+    if not calibration or "test_only" not in calibration:
+        return None
+    flag = np.asarray(calibration["test_only"]).reshape(-1)
+    if flag.size == 0 or not bool(flag[0]):
+        return None
+    raw = calibration.get("label")
+    if raw is None:
+        return TEST_ONLY_LABEL
+    text = str(np.asarray(raw).reshape(-1)[0]).strip()
+    return text or TEST_ONLY_LABEL
+
+
+def k_txt_test_label(path: Optional[Path]) -> Optional[str]:
+    """Return the uncalibrated label when K.txt carries the synthetic warning."""
+    if path is None:
+        return None
+    path = Path(path)
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    if TEST_ONLY_LABEL in text:
+        return TEST_ONLY_LABEL
+    return None
 
 
 def scale_intrinsics(k: np.ndarray, scale: float) -> np.ndarray:

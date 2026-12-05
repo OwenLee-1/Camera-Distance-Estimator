@@ -1,197 +1,226 @@
-# Real-Time Stereo Vision Obstacle Proximity Monitor
+# VFS Flight Operations — Stereo Obstacle Monitor
 
-Ground-based flight-test tool that estimates obstacle proximity from a dual DJI O4 Pro stereo pair. It helps the Ground Control Operator (GCO) independently check whether the aircraft’s onboard obstacle system is triggering near the intended ~8 m threshold.
+Ground-based flight-test instrumentation that estimates forward obstacle proximity from a dual **DJI O4 Pro** stereo pair. The Ground Control Operator (GCO) can independently check whether the aircraft onboard obstacle system is reacting near the intended **~8 m** threshold.
 
-Depth can be computed with either:
+**This application does not control the aircraft.** It is experimental monitoring software. Do **not** claim physical distance accuracy, true camera exposure synchronization, or flight readiness until physical stereo calibration and measured validation are complete. Invalid measurements must never be treated as clear airspace.
 
-- **NVIDIA Fast-FoundationStereo** (CUDA GPU + model weights), or
-- **OpenCV StereoSGBM** (CPU-only; no PyTorch, CUDA, or NVIDIA weights)
+## Project objective
 
-**This application does not control the aircraft.** It is experimental instrumentation. Do not treat a successful software run as operational validation. Invalid measurements must never be treated as clear airspace, and physical distance accuracy still requires measured validation.
+Deliver a reliable Windows ground-computer tool that:
 
-## System overview
+1. Ingests left/right RTSP video from Cosmostreamer on Raspberry Pi 4B units
+2. Soft-pairs frames from independent wireless cameras
+3. Rectifies with a one-time stereo calibration
+4. Computes metric forward depth \(Z = f_x B / d\) (SGBM CPU or NVIDIA CUDA)
+5. Estimates nearest obstacle inside a forward ROI
+6. Displays status to the GCO and logs CSV for post-flight comparison
 
-1. Acquire left/right video (USB, file, or network stream from Raspberry Pi / Cosmostreamer).
-2. Soft-synchronize frames (independent wireless cameras are not genlocked).
-3. Undistort/rectify with a one-time stereo calibration.
-4. Run the selected stereo backend → disparity → metric forward depth \(Z = f_x B / d\).
-5. Estimate nearest reliable obstacle inside a forward ROI.
-6. Display status to the GCO (active backend, latency, FPS) and log CSV for post-flight comparison.
+## Hardware configuration
 
-### Status colors
+| Item | Detail |
+|------|--------|
+| Ground computer | Windows 11, Intel Core i5-12450H, Intel UHD, 16 GB RAM |
+| Cameras | 2× DJI O4 Pro @ 1920×1080 |
+| Display / Air Unit path | 2× DJI Goggles N3 |
+| Streamers | 2× Raspberry Pi 4B + Cosmostreamer |
+| Default left URL | `rtsp://169.254.230.161:554/video` |
+| Default right URL | `rtsp://169.254.199.113:554/video` |
+| Physical baseline | **95 mm (0.095 m)** |
+| Default backend | OpenCV StereoSGBM |
 
-| Color | Meaning |
-|-------|---------|
-| Green | Valid measurement; no obstacle inside caution range |
-| Yellow | Valid measurement; obstacle inside caution range |
-| Red | Valid measurement; obstacle ≤ warning range (default 8 m) |
-| Gray | Invalid, stale, disconnected, or insufficient data |
+**IP note:** link-local Cosmostreamer addresses may change after a Pi reboot. Update `monitor_config.yaml` or pass `--left` / `--right`.
 
-Missing depth is **never** treated as clear airspace.
+## Software architecture
 
-### Distance definition
+| Module | Role |
+|--------|------|
+| `main.py` | Pipeline worker thread + Tkinter UI orchestration / shutdown |
+| `monitor_config.yaml` | Central ground-computer defaults (CLI overrides) |
+| `config.py` | Dataclass config + YAML loader |
+| `video_input.py` | Threaded capture, timeouts, reconnect, stale/freeze detection |
+| `frame_sync.py` | Soft pairing on **local arrival** time (not exposure sync) |
+| `calibration_setup.py` | Physical checkerboard calibration |
+| `generate_test_calibration.py` | Temporary synthetic calibration (software checks only) |
+| `calibration.py` | Load maps / `K.txt`, rectify |
+| `stereo_sgbm.py` / `distance_calc.py` | Depth backends (SGBM / NVIDIA) |
+| `obstacle.py` | ROI / cluster proximity estimate + exclusion masks |
+| `display.py` | Dark GCO monitor (Tkinter; no depth-map visualization) |
+| `data_logger.py` | Unique timestamped CSV per session |
+| `benchmark_scales.py` | Scale / latency / FPS benchmarking |
+| `Launch_Test_Monitor.bat` | Live + synthetic calibration |
+| `Launch_Monitor.bat` | Live + real calibration only |
+| `docs/OSD_AND_EXCLUSION_MASKS.md` | OSD / airframe masking guidance |
 
-Reported range is **camera-axis forward depth Z**, not Euclidean 3D range and not aircraft-body distance unless the stereo rig coincides with that frame.
+Capture and stereo inference run off the UI thread so the monitor stays responsive during disconnects or slow SGBM frames.
 
-## Repository layout
+## Installation (Windows)
 
-| Path | Role |
-|------|------|
-| `main.py` | Application entry / pipeline orchestration |
-| `config.py` | Central defaults (overridable by CLI), including SGBM params |
-| `video_input.py` | Threaded capture workers + reconnection |
-| `frame_sync.py` | Best-effort stereo pair timing |
-| `calibration_setup.py` | One-time checkerboard stereo calibration |
-| `calibration.py` | Load maps, rectify, scale K, read/write `K.txt` |
-| `distance_calc.py` | Fast-FoundationStereo inference + shared depth conversion |
-| `stereo_sgbm.py` | OpenCV StereoSGBM CPU backend |
-| `obstacle.py` | ROI / cluster / temporal proximity estimate |
-| `display.py` | OpenCV GCO monitor |
-| `data_logger.py` | CSV (+ optional annotated video) logging |
-| `functions.py` | Small utilities |
-| `Fast-FoundationStereo/` | Upstream NVIDIA repo (do not modify unless required) |
-| `tests/` | CUDA-free unit tests |
-
-## Environment
-
-### CPU laptop (Intel Core i5 / UHD Graphics, Python 3.12)
-
-Use the OpenCV SGBM backend — no PyTorch or CUDA required:
-
-```bash
-cd Camera-Distance-Estimator
+```powershell
+cd C:\Users\VFS\Camera-Distance-Estimator
 python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-python main.py --mode demo --backend sgbm --once
-```
-
-### macOS / general development
-
-Useful for video ingestion, calibration UI dry-runs, synthetic depth, and unit tests:
-
-```bash
-cd Camera-Distance-Estimator
-python3 -m venv .venv
-source .venv/bin/activate
+.\.venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-CUDA / PyTorch are **not** required for `--backend sgbm`, `--mode synthetic`, or `tests/`.
+Optional CPU/memory stats in benchmarks:
 
-### Windows ground computer with NVIDIA CUDA (HP ZBook + RTX)
-
-Follow Fast-FoundationStereo’s setup (Python 3.12 recommended by NVIDIA):
-
-```bash
-conda create -n ffs python=3.12 && conda activate ffs
-pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
-pip install -r Fast-FoundationStereo/requirements.txt
-pip install -r requirements.txt
+```powershell
+pip install psutil
 ```
 
-Download research weights into `Fast-FoundationStereo/weights/` (for example `23-36-37/model_best_bp2_serialize.pth`) from the link in `Fast-FoundationStereo/readme.md`. Commercial weights use NVIDIA’s separate distribution terms.
+CUDA / Fast-FoundationStereo are only required for `--backend nvidia`.
 
-Confirm the NVIDIA sample pair:
+## Launch instructions
 
-```bash
-python main.py --mode demo --backend nvidia --once
-# or let auto pick NVIDIA when CUDA + weights are present:
-python main.py --mode demo --backend auto --once --no-display
-```
+### Double-click launchers
 
-## Stereo backends
+| Launcher | Behavior |
+|----------|----------|
+| `Launch_Test_Monitor.bat` | Uses `test_calibration\` synthetic files; shows **TEST ONLY - UNCALIBRATED**; uses `.venv` |
+| `Launch_Monitor.bat` | Requires real `calibration_data.npz` + `K.txt`; rejects missing or synthetic files; uses `.venv` |
 
-| `--backend` | Engine | Requirements |
-|-------------|--------|--------------|
-| `auto` | NVIDIA if CUDA + weights exist, else SGBM | Depends on what is available |
-| `nvidia` | Fast-FoundationStereo | CUDA GPU + `.pth` weights |
-| `sgbm` | OpenCV `StereoSGBM` | `opencv-contrib-python` only |
+### PowerShell
 
-SGBM notes:
+```powershell
+cd C:\Users\VFS\Camera-Distance-Estimator
+.\.venv\Scripts\activate
 
-- OpenCV returns fixed-point disparity; this project converts to float pixels by **dividing by 16**, then reuses the shared `disparity_to_depth` path.
-- Invalid / failed matches are filtered to NaN depth (not treated as clear airspace).
-- Tunables live in `config.py` → `SgbmConfig` (`num_disparities`, `block_size`, `P1`/`P2`, uniqueness, speckles, mode, …).
-- Existing `--scale` still resizes the stereo pair and scales camera intrinsics accordingly.
-- The GCO HUD shows **backend**, **inference_ms** (processing latency), and **fps**.
+# Synthetic uncalibrated live monitor
+python main.py --config monitor_config.yaml --mode live --backend sgbm `
+  --calibration test_calibration\calibration_data.npz --k-txt test_calibration\K.txt
 
-## Calibration (one time per fixed mount)
+# Real calibration (after checkerboard calibration exists)
+python main.py --config monitor_config.yaml --mode live --backend sgbm `
+  --calibration calibration_data.npz --k-txt K.txt --require-real-calibration
 
-Printed board: **9×6 internal corners**, nominal **25 mm** squares (measure the real print).
-
-```bash
-python calibration_setup.py --left 0 --right 1 --pairs 35 --square-mm 25
-```
-
-Writes:
-
-- `calibration_data.npz` — maps, `K_rect`, baseline, ROIs, quality metrics
-- `K.txt` — NVIDIA format (flattened 3×3 K + baseline meters)
-
-**Wide-angle note:** DJI O4 Pro lenses may need a fisheye model if residual error remains high with the standard OpenCV pinhole/distortion model. Validate vertical epipolar residual and measured-vs-estimated depth at known ranges (especially near 8 m) before flight-test use.
-
-Electronic stabilization that changes intrinsics/extrinsics between calibration and flight will invalidate results—disable EIS or recalibrate in the flight imaging configuration.
-
-## Running
-
-```bash
-# CPU demo on the sample stereo pair (no CUDA / weights)
-python main.py --mode demo --backend sgbm --once
-
-# Live cameras / streams (configure real sources)
-python main.py --mode live --backend sgbm --left 0 --right 1
-python main.py --mode live --left rtsp://pi-left/stream --right rtsp://pi-right/stream
-
-# Prerecorded videos
-python main.py --mode file --backend sgbm --left left.mp4 --right right.mp4 --skip-rectify --k-txt K.txt
-
-# Synthetic depth pipeline (matcher bypass)
-python main.py --mode synthetic --synthetic-distance 6 --once --no-display
-
-# Tune inference / warnings
-python main.py --mode live --backend sgbm --scale 0.5 --max-disp 128 --warning-m 8 --caution-m 15
-```
-
-Keys: `q` or `Esc` quits the monitor window.
-
-Logs are written under `logs/` as timestamped CSV. Optional `--record-video` stores an annotated mosaic (bounded writer; frames are not kept unboundedly in RAM).
-
-## Configuration highlights
-
-Defaults live in `config.py`:
-
-- Video buffer size, max pair delta, max frame age, reconnect delay
-- Backend selection (`backend`) and `SgbmConfig` StereoSGBM parameters
-- NVIDIA `valid_iters`, `max_disp`, inference `scale`, AMP
-- Forward ROI (normalized), cluster size, depth percentile, temporal window
-- Caution / warning thresholds (meters of camera-axis Z)
-
-## Testing without aircraft hardware
-
-```bash
-python -m unittest discover -s tests -v
-python main.py --mode synthetic --synthetic-distance 6 --once --no-display
+# Headless / demo / synthetic pipeline checks
 python main.py --mode demo --backend sgbm --once --no-display
+python main.py --mode synthetic --synthetic-distance 6 --once --no-display
 ```
 
-On a CUDA laptop with downloaded weights, also run `--mode demo --backend nvidia`.
+Keys / exit: **Exit** button, window close, **Q**, **Esc**, **Ctrl+C**.
 
-## Engineering limitations (read before flight test)
+## Camera connection troubleshooting
 
-- Independent DJI wireless paths are **not** hardware-synchronized. Pairing uses source PTS when available, otherwise **computer arrival time**, which is **not** true exposure time.
-- Compression, radio latency, vibration, mount flex, and stereo mismatches all bias depth.
-- Both backends expect **rectified, undistorted** imagery; left/right must not be swapped.
-- SGBM is a classical matcher: denser NVIDIA depth and absolute range accuracy still need tape/laser validation on the flight mount.
-- Prefer processing the **latest** suitable pair over building a backlog.
-- Performance targets (~10–15 Hz depth, &lt;200 ms end-to-end) are engineering goals—measure on the target computer before relying on them.
+1. Confirm Ethernet link-local addressing (`169.254.x.x`) on the ground PC NIC used for the Pis.
+2. `ping 169.254.230.161` and `ping 169.254.199.113` (addresses may differ after reboot).
+3. Run `python test_streams.py` and verify both OpenCV windows update.
+4. If RTSP returns 503 / timeout, reboot Cosmostreamer / check Goggles ↔ O4 link.
+5. Workers reconnect automatically; UI shows DOWN / STALE / FROZEN distinctly.
+6. Stale distances are never kept as VALID when sync or cameras fail.
 
-## Outstanding hardware-dependent work
+## Synthetic calibration (software only)
 
-- Confirm Cosmostreamer URL/protocol for each Pi and set `--left` / `--right` accordingly.
-- Download Fast-FoundationStereo weights onto the CUDA Windows machine (optional if using SGBM only).
-- Run physical stereo calibration on the flight mount; archive RMS / vertical residual.
-- Compare estimated Z against tape/laser ranges around 8 m for the selected backend.
-- Characterize wireless latency and achievable soft-sync quality in flight RF conditions.
-- Decide whether fisheye calibration is required from measured residuals.
-- Optionally exclude visible airframe pixels via `ObstacleConfig.exclude_rois_norm`.
+```powershell
+python generate_test_calibration.py
+```
+
+Writes **only** under `test_calibration\`. Distances are **TEST ONLY — UNCALIBRATED** and must not be used for flight safety decisions.
+
+## Physical checkerboard calibration
+
+Board: **9×6 internal corners**. Measure printed square size (mm).
+
+```powershell
+python calibration_setup.py `
+  --left rtsp://169.254.230.161:554/video `
+  --right rtsp://169.254.199.113:554/video `
+  --pairs 35 --square-mm 25
+```
+
+Writes project-root `calibration_data.npz` and `K.txt`. Archive RMS / vertical residual. Verify calibrated baseline ≈ **0.095 m**.
+
+Wide-angle / OSD note: see `docs/OSD_AND_EXCLUSION_MASKS.md`. Fisheye may be required if residuals stay large.
+
+## Performance benchmarking
+
+Observed on this class of laptop with synthetic calibration / SGBM @ scale 0.5: ~6.5 FPS and ~216 ms inference before this optimization pass. Targets (not hard gates): **≥10 FPS**, **&lt;100 ms** inference when achievable, without picking the lowest scale from FPS alone (95 mm baseline needs disparity resolution near 8 m).
+
+```powershell
+# Offline demo images (always available)
+python benchmark_scales.py --mode demo --seconds 8 --opencv-threads 4
+
+# Live cameras (hardware-dependent)
+python benchmark_scales.py --mode live --seconds 12 --opencv-threads 4 `
+  --calibration test_calibration\calibration_data.npz --k-txt test_calibration\K.txt
+```
+
+Reports average FPS, avg / p95 inference ms, pair success %, valid depth %, skipped reused frames, and optional CPU/RSS. CSV → `benchmark_results\scale_benchmark.csv`.
+
+Then set `model.scale` in `monitor_config.yaml` to the highest scale that still meets latency goals **and** later passes measured accuracy near 8 m.
+
+## Static distance accuracy testing (after physical calibration)
+
+1. Place a flat target on-axis at known tape/laser ranges: 2, 4, 6, **7, 8, 9**, 10, 12, 15 m.
+2. Launch `Launch_Monitor.bat` (real calibration).
+3. Record CSV distance vs truth; prioritize **7–9 m**.
+4. Note ROI contents, lighting, and whether OSD exclusion masks are enabled.
+5. Repeat at the candidate processing scales from the benchmark.
+
+## Dynamic testing procedure
+
+1. Confirm both cameras OK and pair success is stable on the ground.
+2. Log a taxi / slow approach toward a known obstacle while an observer notes onboard obstacle alerts.
+3. Compare CSV obstacle distance / warning state timestamps with onboard events (manual notes or separate avionics log).
+4. Characterize wireless latency and soft-sync quality; remember arrival matching ≠ exposure sync.
+
+## CSV logging
+
+Each session creates a unique UTC-stamped file under `logs/` (never overwritten). Fields include:
+
+- `timestamp_utc`, `elapsed_session_s`
+- `obstacle_distance_m` (blank when invalid), `measurement_valid`, `warning_state`, `measurement_reason`
+- `calibration_type`, `active_backend`, `processing_scale`
+- Left/right arrival timestamps, source PTS (diagnostic), `timestamp_reference`, `pair_delta_s`
+- `inference_ms`, `processing_fps`
+- Camera connection + sync status
+
+Logs flush continuously and close on shutdown / disconnect paths.
+
+## GCO UI notes
+
+- Dual live feeds (aspect preserved); depth maps are **not** displayed
+- Synthetic sessions show persistent **TEST ONLY - UNCALIBRATED** and label numerical ranges as **TEST ESTIMATE**
+- Stereo latency / pair delta include **ms** units; session runtime is shown
+- Diagnostics are collapsed by default (**Show diagnostics**)
+- History graph: 30 s with 8 m threshold; invalid samples are gaps
+
+## Frame synchronization
+
+Independent DJI wireless paths are **not** genlocked. Soft pairing uses a shared **local monotonic arrival** clock. Per-stream PTS values are logged separately and are **not** compared across cameras by default (`allow_cross_stream_source_pts: false`). A 0.000 ms UI delta means arrival stamps agreed within display precision — not simultaneous exposure. Paired frame IDs are consumed so old pairs are not reused after reconnect buffers reset.
+
+## Known limitations
+
+- No true hardware exposure synchronization
+- Encode / radio / network latency in arrival times
+- SGBM quality depends on texture, lighting, OSD, and calibration
+- Short 95 mm baseline limits far-range disparity resolution
+- Synthetic calibration is for software bring-up only
+- NVIDIA backend needs CUDA + weights on a different machine class
+
+## Remaining tasks before project completion
+
+1. Real stereo calibration with **35** checkerboard pairs on the flight mount  
+2. Verify calibrated baseline against measured **95 mm**  
+3. Evaluate reprojection / vertical epipolar residuals  
+4. Static accuracy tests **2–15 m**, prioritize **7–9 m**  
+5. Choose processing scale from **accuracy +** benchmark FPS/latency  
+6. Measure end-to-end latency and document sync limits  
+7. Compare stereo estimates with onboard obstacle detection events  
+8. Disable OSD or finalize exclusion masks  
+
+## Unit tests
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+## Common troubleshooting
+
+| Symptom | Action |
+|---------|--------|
+| Cameras DOWN | Check Pi power, Ethernet, updated RTSP URLs |
+| `no_pair_within_tolerance` | Confirm arrival-based sync; inspect diagnostics; do not blindly widen tolerance |
+| High latency / low FPS | Run `benchmark_scales.py`; try `opencv_num_threads: 4`; adjust `scale` carefully |
+| OSD ghosts in depth | Disable goggles OSD or set `exclude_rois_norm` |
+| Launcher refuses real mode | Missing/synthetic `K.txt` — run `calibration_setup.py` |

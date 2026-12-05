@@ -4,8 +4,11 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 logs/
+benchmark_results/
 *.mp4
 calibration_data.npz
 K.txt
+test_calibration/calibration_data.npz
+test_calibration/K.txt
 .idea/
 .vscode/

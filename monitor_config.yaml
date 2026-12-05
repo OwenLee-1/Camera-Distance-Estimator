@@ -1,0 +1,73 @@
+# VFS Flight Operations — Stereo Obstacle Monitor configuration
+# CLI flags override these values. This file is for ground-computer defaults.
+#
+# Experimental instrumentation only. Physical stereo calibration and measured
+# distance validation are required before flight-test conclusions.
+#
+# NOTE: Raspberry Pi / Cosmostreamer link-local IPs may change after a reboot.
+# Update left_source / right_source here (or pass --left / --right) if streams move.
+
+mode: live
+backend: sgbm
+
+# OpenCV CPU threads for SGBM on the i5-12450H ground laptop (0 = OpenCV default).
+opencv_num_threads: 4
+
+video:
+  left_source: "rtsp://169.254.230.161:554/video"
+  right_source: "rtsp://169.254.199.113:554/video"
+  buffer_size: 3
+  reconnect_delay_s: 1.0
+  max_frame_age_s: 0.5
+  # Soft sync uses local arrival times for independent RTSP cameras.
+  max_pair_delta_s: 0.080
+  open_timeout_ms: 8000
+  read_timeout_ms: 5000
+  stale_timeout_s: 2.0
+  freeze_timeout_s: 3.0
+  # Independent DJI/Cosmostreamer PTS clocks must NOT be compared.
+  allow_cross_stream_source_pts: false
+
+model:
+  # Processing resolution scale (1.0 = full 1920x1080). Intrinsics scale with this.
+  # With a 95 mm baseline, do not pick the lowest scale from FPS alone.
+  # Use benchmark_scales.py, then confirm accuracy near 8 m after physical calibration.
+  scale: 0.5
+  max_disp: 128
+  valid_iters: 8
+  require_cuda: false
+
+calibration:
+  calibration_path: calibration_data.npz
+  k_txt_path: K.txt
+  skip_rectify: false
+
+obstacle:
+  warning_m: 8.0
+  caution_m: 15.0
+  roi_norm: [0.25, 0.20, 0.75, 0.75]
+  temporal_window: 5
+  # Normalized exclusion rectangles [x0, y0, x1, y1] in [0,1].
+  # Use these for DJI goggles OSD banners and fixed airframe / mount pixels.
+  # Example (disabled by default — measure your OSD before enabling):
+  # exclude_rois_norm:
+  #   - [0.00, 0.00, 1.00, 0.08]   # top OSD band
+  #   - [0.00, 0.92, 1.00, 1.00]   # bottom OSD band
+  exclude_rois_norm: []
+
+display:
+  window_title: "VFS Flight Operations / Stereo Obstacle Monitor"
+  show_right: true
+  show_depth: false
+  history_seconds: 30.0
+  ui_poll_ms: 50
+  show_debug_panel: false
+  preview_max_edge: 960
+
+logging:
+  enabled: true
+  log_dir: logs
+  csv_prefix: flight_log
+  record_video: false
+
+target_process_hz: 12.0

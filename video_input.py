@@ -9,8 +9,8 @@ Timing limitation:
   frame became available to this process, or (2) OpenCV source timestamps such
   as CAP_PROP_POS_MSEC when the backend provides them. Independent DJI O4 Pro
   wireless paths are not hardware-synchronized; computer-side arrival time is
-  NOT the true camera exposure time. Prefer genuine source timestamps when the
-  stream container exposes them, and treat sync as soft / best-effort.
+  NOT the true camera exposure time. Per-stream source PTS values generally do
+  NOT share a common origin across cameras and must not be compared for sync.
 """
 
 from __future__ import annotations
@@ -49,6 +49,8 @@ class CameraHealth:
     last_arrival_monotonic: Optional[float]
     reconnect_count: int
     last_error: Optional[str]
+    stale: bool = False
+    frozen: bool = False
 
 
 class CaptureWorker:
@@ -61,12 +63,21 @@ class CaptureWorker:
         buffer_size: int = 2,
         reconnect_delay_s: float = 1.0,
         backend: Optional[int] = None,
+        *,
+        open_timeout_ms: int = 8000,
+        read_timeout_ms: int = 5000,
+        stale_timeout_s: float = 2.0,
+        freeze_timeout_s: float = 3.0,
     ) -> None:
         self.source = source
         self.name = name
         self.buffer_size = max(1, int(buffer_size))
         self.reconnect_delay_s = float(reconnect_delay_s)
         self.backend = backend
+        self.open_timeout_ms = int(open_timeout_ms)
+        self.read_timeout_ms = int(read_timeout_ms)
+        self.stale_timeout_s = float(stale_timeout_s)
+        self.freeze_timeout_s = float(freeze_timeout_s)
 
         self._lock = threading.Lock()
         self._buffer: Deque[FramePacket] = deque(maxlen=self.buffer_size)
@@ -81,8 +92,11 @@ class CaptureWorker:
             reconnect_count=0,
             last_error=None,
         )
+        self._last_signature: Optional[Tuple[int, ...]] = None
+        self._signature_changed_monotonic: Optional[float] = None
         # File sources should not spin reconnect forever after EOF.
         self._is_file = isinstance(source, str) and _looks_like_file(source)
+        self._is_network = isinstance(source, str) and _looks_like_network(source)
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -96,9 +110,11 @@ class CaptureWorker:
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=2.0)
+            self._thread.join(timeout=3.0)
             self._thread = None
         self._release_cap()
+        with self._lock:
+            self._buffer.clear()
 
     def get_latest(self) -> Optional[FramePacket]:
         with self._lock:
@@ -118,21 +134,57 @@ class CaptureWorker:
         with self._lock:
             return list(self._buffer)
 
-    def health(self) -> CameraHealth:
+    def clear_buffer(self) -> None:
         with self._lock:
+            self._buffer.clear()
+            self._last_signature = None
+            self._signature_changed_monotonic = None
+
+    def discard_up_to(self, frame_id: int) -> None:
+        """Drop buffered frames at or before ``frame_id`` so pairs are not reused."""
+        with self._lock:
+            while self._buffer and self._buffer[0].frame_id <= int(frame_id):
+                self._buffer.popleft()
+
+    def health(self) -> CameraHealth:
+        now = time.monotonic()
+        with self._lock:
+            last = self._health.last_arrival_monotonic
+            stale = False
+            frozen = False
+            if last is None:
+                stale = self._health.frames_received > 0 or self._health.reconnect_count > 0
+            else:
+                age = now - last
+                if age > self.stale_timeout_s:
+                    stale = True
+                if (
+                    self._signature_changed_monotonic is not None
+                    and (now - self._signature_changed_monotonic) > self.freeze_timeout_s
+                    and not stale
+                ):
+                    frozen = True
+            connected = bool(self._health.connected) and not stale
             return CameraHealth(
-                connected=self._health.connected,
+                connected=connected,
                 frames_received=self._health.frames_received,
                 last_arrival_monotonic=self._health.last_arrival_monotonic,
                 reconnect_count=self._health.reconnect_count,
                 last_error=self._health.last_error,
+                stale=stale,
+                frozen=frozen,
             )
 
     def _open_cap(self) -> bool:
         self._release_cap()
+        self.clear_buffer()
+        backend = self.backend
+        if backend is None and self._is_network:
+            backend = cv2.CAP_FFMPEG
         try:
-            if self.backend is not None:
-                cap = cv2.VideoCapture(self.source, self.backend)
+            # Prefer the constructor form used successfully with Cosmostreamer RTSP.
+            if backend is not None:
+                cap = cv2.VideoCapture(self.source, backend)
             else:
                 cap = cv2.VideoCapture(self.source)
         except Exception as exc:  # noqa: BLE001 - surface backend failures
@@ -146,15 +198,27 @@ class CaptureWorker:
                 self._health.connected = False
                 self._health.last_error = f"Failed to open source: {self.source}"
             return False
-        # Prefer small capture buffers when the backend honors the property.
         try:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         except Exception:
             pass
+        # OpenCV only honors these on some backends; set after open when possible.
+        if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+            try:
+                cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.open_timeout_ms)
+            except Exception:
+                pass
+        if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+            try:
+                cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.read_timeout_ms)
+            except Exception:
+                pass
         self._cap = cap
         with self._lock:
             self._health.connected = True
             self._health.last_error = None
+            self._last_signature = None
+            self._signature_changed_monotonic = time.monotonic()
         return True
 
     def _release_cap(self) -> None:
@@ -180,6 +244,12 @@ class CaptureWorker:
             return None, False
         return msec / 1000.0, True
 
+    @staticmethod
+    def _frame_signature(frame: np.ndarray) -> Tuple[int, ...]:
+        """Cheap content fingerprint for freeze detection (not cryptographic)."""
+        small = cv2.resize(frame, (16, 16), interpolation=cv2.INTER_AREA)
+        return tuple(int(v) for v in small.reshape(-1)[::8])
+
     def _run(self) -> None:
         eof_reached = False
         while not self._stop.is_set():
@@ -200,6 +270,7 @@ class CaptureWorker:
                     self._health.connected = False
                     self._health.last_error = "Frame read failed"
                 self._release_cap()
+                self.clear_buffer()
                 if self._is_file:
                     eof_reached = True
                     break
@@ -209,7 +280,11 @@ class CaptureWorker:
                 continue
 
             source_ts, has_source_ts = self._read_source_timestamp_s()
+            signature = self._frame_signature(frame)
             with self._lock:
+                if signature != self._last_signature:
+                    self._last_signature = signature
+                    self._signature_changed_monotonic = arrival
                 self._frame_id += 1
                 packet = FramePacket(
                     frame=frame,
@@ -231,6 +306,13 @@ def _looks_like_file(source: str) -> bool:
     if lower.startswith(("rtsp://", "rtsps://", "http://", "https://", "udp://", "tcp://")):
         return False
     return True
+
+
+def _looks_like_network(source: str) -> bool:
+    lower = source.lower()
+    return lower.startswith(
+        ("rtsp://", "rtsps://", "http://", "https://", "udp://", "tcp://")
+    )
 
 
 def get_video(source: SourceSpec, backend: Optional[int] = None):
@@ -278,13 +360,23 @@ class StereoCapture:
         buffer_size: int = 2,
         reconnect_delay_s: float = 1.0,
         backend: Optional[int] = None,
+        *,
+        open_timeout_ms: int = 8000,
+        read_timeout_ms: int = 5000,
+        stale_timeout_s: float = 2.0,
+        freeze_timeout_s: float = 3.0,
     ) -> None:
-        self.left = CaptureWorker(
-            left_source, "left", buffer_size, reconnect_delay_s, backend
+        common = dict(
+            buffer_size=buffer_size,
+            reconnect_delay_s=reconnect_delay_s,
+            backend=backend,
+            open_timeout_ms=open_timeout_ms,
+            read_timeout_ms=read_timeout_ms,
+            stale_timeout_s=stale_timeout_s,
+            freeze_timeout_s=freeze_timeout_s,
         )
-        self.right = CaptureWorker(
-            right_source, "right", buffer_size, reconnect_delay_s, backend
-        )
+        self.left = CaptureWorker(left_source, "left", **common)
+        self.right = CaptureWorker(right_source, "right", **common)
 
     def start(self) -> None:
         self.left.start()
